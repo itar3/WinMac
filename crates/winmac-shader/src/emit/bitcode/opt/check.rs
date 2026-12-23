@@ -26,7 +26,7 @@ use std::collections::HashMap;
 
 use super::super::{Bin, Cast, Const, Inst, Op, Term, Ty, TypeDef, V, for_each_operand, pred};
 use super::group::{Did, Group, differs};
-use super::{Effect, MEET, Module, Tree, mask, signed};
+use super::{Effect, FLAT, JOIN, MEET, Module, Tree, mask, signed};
 
 /// The blocks run before [`run`] stops a program (loops whose count comes
 /// from made-up values run long).
@@ -135,6 +135,27 @@ pub(crate) struct Before {
     /// Its thread groups' runs, where it has any that hand something over.
     groups: Vec<Did>,
     size: [u32; 3],
+    /// Whether `runs` are [`run_by_lanes`]'s, and what the passes before those differed in.
+    branches: bool,
+    first: Option<String>,
+}
+
+/// The first input on which `m` does something else than `runs`, and how; and whether a run was stopped.
+fn differ(m: &Module, runs: &[(Vec<Event>, bool)], run: fn(&Module, u64) -> (Vec<Event>, bool)) -> (Option<String>, bool) {
+    let mut stopped = false;
+    for (n, (&seed, (want, cut))) in SEEDS.iter().zip(runs).enumerate() {
+        let (got, cut_after) = run(m, seed);
+        stopped |= *cut || cut_after;
+        // A run stopped at its number of blocks gets further with fewer blocks: then what both did is compared.
+        let both = if *cut { want.len().min(got.len()) } else { usize::MAX };
+        let same = if *cut { got[..both] == want[..both] } else { &got == want && !cut_after };
+        if !same {
+            let at = want.iter().zip(&got).position(|(a, b)| a != b).unwrap_or(want.len().min(got.len()));
+            let (w, g) = (want.get(at), got.get(at));
+            return (Some(format!("input {n}: effect {at} of {}/{}: {w:?} became {g:?}", want.len(), got.len())), stopped);
+        }
+    }
+    (None, stopped)
 }
 
 /// The groups run: the input, and whether the waves run last to first.
@@ -159,8 +180,17 @@ pub(crate) fn before(m: &mut Module, passes: u32, size: Option<[u32; 3]>) -> Bef
         m.optimise(MEET);
         m.meetings.clear();
     }
-    let runs = SEEDS.iter().map(|&s| run(m, s)).collect();
-    Before { shape, bytes, ssa, runs, groups, size: size.unwrap_or_default() }
+    let mut runs: Vec<_> = SEEDS.iter().map(|&s| run(m, s)).collect();
+    // The passes that take branches away are compared with what the others left, by the lanes a wave operation has
+    // and not by the blocks before it; the others first, by the blocks.
+    let branches = passes & (FLAT | JOIN) != 0;
+    let mut first = None;
+    if branches {
+        m.optimise(passes & !(MEET | FLAT | JOIN));
+        first = differ(m, &runs, run).0;
+        runs = SEEDS.iter().map(|&s| run_by_lanes(m, s)).collect();
+    }
+    Before { shape, bytes, ssa, runs, groups, size: size.unwrap_or_default(), branches, first }
 }
 
 /// Compares `m` (after the passes) with what [`before`] found, and keeps the
@@ -176,25 +206,9 @@ pub(crate) fn after(m: &Module, before: Before, bitcode: &[u8], strict: bool) {
         bitcode: (bitcode.len(), fnv(bitcode)),
         ..Report::default()
     };
-    for (n, (&seed, (want, cut))) in SEEDS.iter().zip(&before.runs).enumerate() {
-        let (got, cut_after) = run(m, seed);
-        report.cut |= *cut || cut_after;
-        if &got != want || *cut != cut_after {
-            let at = want
-                .iter()
-                .zip(&got)
-                .position(|(a, b)| a != b)
-                .unwrap_or(want.len().min(got.len()));
-            report.differs = Some(format!(
-                "input {n}: effect {at} of {}/{}: {:?} became {:?}",
-                want.len(),
-                got.len(),
-                want.get(at),
-                got.get(at)
-            ));
-            break;
-        }
-    }
+    let (found, cut) = differ(m, &before.runs, if before.branches { run_by_lanes } else { run });
+    report.differs = before.first.map(|d| format!("before the branches: {d}")).or(found);
+    report.cut = cut;
     if report.differs.is_none() && !before.groups.is_empty() {
         let got = groups(m, before.size);
         let differ = before.groups.iter().zip(&got).enumerate().find_map(|(n, (a, b))| Some((n, differs(a, b)?)));
@@ -563,9 +577,85 @@ pub(super) fn constant(m: &Module, c: u32, seed: u64) -> u64 {
     }
 }
 
+/// Per block: the first block every way on from it to the end goes through (`usize::MAX`: none).
+fn together_again(m: &Module) -> Vec<usize> {
+    let n = m.blocks.len();
+    let succs = |b: usize| super::super::successors(m.blocks[b].term);
+    let mut preds = vec![Vec::new(); n + 1];
+    for b in 0..n {
+        for &s in succs(b).iter() {
+            preds[s].push(b);
+        }
+        if matches!(m.blocks[b].term, Some(Term::Ret)) {
+            preds[n].push(b);
+        }
+    }
+    // Backwards from the end (`n`), each block after those it leads to.
+    let (mut number, mut post) = (vec![usize::MAX; n + 1], Vec::new());
+    let (mut seen, mut stack) = (vec![false; n + 1], vec![(n, 0usize)]);
+    seen[n] = true;
+    while let Some(top) = stack.last_mut() {
+        let (b, k) = *top;
+        top.1 += 1;
+        match preds[b].get(k) {
+            Some(&p) if !seen[p] => {
+                seen[p] = true;
+                stack.push((p, 0));
+            }
+            Some(_) => {}
+            None => {
+                number[b] = post.len();
+                post.push(b);
+                stack.pop();
+            }
+        }
+    }
+    let mut next = vec![usize::MAX; n + 1];
+    next[n] = n;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in post.iter().rev().filter(|&&b| b != n) {
+            let ends = matches!(m.blocks[b].term, Some(Term::Ret)).then_some(n);
+            let mut new = usize::MAX;
+            for s in succs(b).iter().copied().chain(ends).filter(|&s| next[s] != usize::MAX) {
+                if new == usize::MAX {
+                    new = s;
+                    continue;
+                }
+                let (mut x, mut y) = (s, new);
+                while x != y {
+                    while number[x] < number[y] {
+                        x = next[x];
+                    }
+                    while number[y] < number[x] {
+                        y = next[y];
+                    }
+                }
+                new = x;
+            }
+            if next[b] != new {
+                next[b] = new;
+                changed = true;
+            }
+        }
+    }
+    next.truncate(n);
+    next
+}
+
 /// Runs `m` with the made-up inputs of `seed`: its effects in order, and
 /// whether it was stopped at [`MAX_BLOCKS`].
 pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
+    run_as(m, seed, false)
+}
+
+/// [`run`], but wave operations see the branches the thread is inside of instead of the blocks it ran.
+fn run_by_lanes(m: &Module, seed: u64) -> (Vec<Event>, bool) {
+    run_as(m, seed, true)
+}
+
+fn run_as(m: &Module, seed: u64, by_lanes: bool) -> (Vec<Event>, bool) {
     let mut trace: Vec<Event> = Vec::new();
     if m.blocks.is_empty() {
         return (trace, false);
@@ -583,8 +673,15 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
     let mut memory: HashMap<u64, u64> = HashMap::new();
     // Bumped by every effect: what reads of memory see.
     let mut writes = 0u64;
-    // Bumped by every effect and every block entered: what wave operations
-    // see (the lanes running them).
+    // The branches the thread is inside of (each with the block where its two sides are together again), as a hash of
+    // their outcomes: which lanes run with it, what wave operations see. (Not the blocks entered: a branch both of
+    // whose sides are over has every lane back that was there before it.)
+    let meets = together_again(m);
+    let mut inside: Vec<(usize, u64, V, u32)> = Vec::new();
+    // How often each value was made: a branch on a value the thread is inside of a branch on already parts no lanes
+    // (unless it was made anew since, in a loop).
+    let mut times = vec![0u32; m.insts.len()];
+    // Bumped by every effect: they see those too.
     let mut lanes = 0u64;
     let eval = |vals: &[Option<u64>], v: V| -> Result<u64, String> {
         match v {
@@ -604,7 +701,10 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
     let mut path: Vec<usize> = Vec::new();
     for _ in 0..MAX_BLOCKS {
         let blk = &m.blocks[b];
-        lanes += 1;
+        lanes += u64::from(!by_lanes);
+        while inside.last().is_some_and(|x| x.0 == b) {
+            inside.pop();
+        }
         // Joins take their values together, before any is assigned.
         let mut joined = Vec::with_capacity(blk.phis.len());
         for &p in &blk.phis {
@@ -638,6 +738,7 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
         }
         for (p, x) in joined {
             vals[p as usize] = x;
+            times[p as usize] += 1;
         }
         // What `Module::write` writes: an instruction nothing reads that
         // has no effect is not run.
@@ -707,7 +808,7 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
                         // A host table reads the same whatever the program stores (`opt::TABLES`).
                         Effect::Reads if operands.len() > 1 && m.host_tables.contains(&operands[1]) => {}
                         Effect::Reads => w.push(writes),
-                        Effect::Lanes => w.push(lanes),
+                        Effect::Lanes => w.extend([lanes, inside.last().map_or(0, |x| x.1)]),
                         Effect::Writes => {
                             trace.push((func.name.clone(), args.clone()));
                             writes += 1;
@@ -731,6 +832,7 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
                 }
             };
             vals[i as usize] = Some(r);
+            times[i as usize] += 1;
         }
         from = b;
         let passes_on = blk.phis.is_empty() && matches!(blk.term, Some(Term::Br(_)));
@@ -749,8 +851,14 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
             }
             Some(Term::Br(t)) => t,
             Some(Term::CondBr(c, t, f)) => match eval(&vals, c) {
-                Ok(x) if x & 1 != 0 => t,
-                Ok(_) => f,
+                Ok(x) => {
+                    let made = if let V::Inst(i) = c { times[i as usize] } else { 0 };
+                    if by_lanes && t != f && made != 0 && !inside.iter().any(|x| (x.2, x.3) == (c, made)) {
+                        let outer = inside.last().map_or(0, |x| x.1);
+                        inside.push((meets[from], hash(seed, &[11, outer, x & 1]), c, made));
+                    }
+                    if x & 1 != 0 { t } else { f }
+                }
                 Err(e) => {
                     fail(&mut trace, e);
                     return (trace, false);

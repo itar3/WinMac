@@ -51,6 +51,7 @@ use std::collections::HashMap;
 
 #[cfg(test)]
 pub(crate) mod check;
+mod flat;
 #[cfg(test)]
 mod group;
 mod logic;
@@ -83,11 +84,15 @@ pub const TABLES: u32 = 32;
 pub const NEED: u32 = 64;
 /// Meetings of the thread group at a barrier that nothing needs ([`meet`]).
 pub const MEET: u32 = 128;
+/// Branches round a few instructions that may as well run ([`flat`]).
+pub const FLAT: u32 = 256;
+/// Ways that join only to part again on the same condition ([`flat`]).
+pub const JOIN: u32 = 512;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | TABLES | NEED | MEET;
-/// The passes a program gets when none are named: every pass but [`TABLES`], which measured no gain (Apple
-/// family 10, one pair) and so stays one to ask for (`WINMAC_SHADER_CLEAN_PASSES=63`).
-pub const ALL: u32 = MODULE & !TABLES;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | TABLES | NEED | MEET | FLAT | JOIN;
+/// The passes a program gets when none are named: every pass. ([`TABLES`] alone leaves the branches on what it read,
+/// and measured no gain on Apple family 10; with [`JOIN`] those go too.)
+pub const ALL: u32 = MODULE;
 
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -233,6 +238,20 @@ impl Module {
         if passes & MEET != 0 {
             self.meet();
         }
+        self.clean(passes);
+        // Fewer branches: what that leaves on one way is cleaned with the rest.
+        for _ in 0..3 {
+            let mut changed = passes & JOIN != 0 && self.split_joins();
+            changed |= passes & FLAT != 0 && self.flatten();
+            if !changed {
+                break;
+            }
+            self.clean(passes);
+        }
+    }
+
+    /// The passes that leave the branches as they are.
+    fn clean(&mut self, passes: u32) {
         // Without the old values, more of what is left is the same, and
         // conditions merged settle more of the guards.
         for _ in 0..3 {
